@@ -141,9 +141,9 @@ jobs:
         run: npm run build
 
   docker-build:
-    name: Docker Image Builds
+    name: Docker Image Builds and Security Scans
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -184,3 +184,48 @@ jobs:
             --build-arg VITE_AUTH_API_URL=http://localhost:18000 \
             --build-arg VITE_TRANSACTION_API_URL=http://localhost:18001 \
             --tag payflow-frontend:ci .
+
+      - name: Scan Auth and Wallet image
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: image
+          image-ref: payflow-auth-wallet:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Scan Transaction image
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: image
+          image-ref: payflow-transaction:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Scan Fraud image
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: image
+          image-ref: payflow-fraud:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Scan Migration image
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: image
+          image-ref: payflow-migrate:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Scan Frontend image
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: image
+          image-ref: payflow-frontend:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
