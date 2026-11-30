@@ -186,7 +186,7 @@ jobs:
             --tag payflow-frontend:ci .
 
       - name: Scan Auth and Wallet image
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
           image-ref: payflow-auth-wallet:ci
@@ -195,7 +195,7 @@ jobs:
           exit-code: '0'
 
       - name: Scan Transaction image
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
           image-ref: payflow-transaction:ci
@@ -204,7 +204,7 @@ jobs:
           exit-code: '0'
 
       - name: Scan Fraud image
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
           image-ref: payflow-fraud:ci
@@ -213,7 +213,7 @@ jobs:
           exit-code: '0'
 
       - name: Scan Migration image
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
           image-ref: payflow-migrate:ci
@@ -222,7 +222,7 @@ jobs:
           exit-code: '0'
 
       - name: Scan Frontend image
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
           image-ref: payflow-frontend:ci
