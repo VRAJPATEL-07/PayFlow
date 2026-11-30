@@ -1,12 +1,11 @@
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy.exc import SQLAlchemyError
-
 from app.config import Settings
 from app.database import engine
 from app.main import app
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import SQLAlchemyError
 
 client = TestClient(app)
 

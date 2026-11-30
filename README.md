@@ -1,50 +1,183 @@
 @'
 # PayFlow
 
-PayFlow is a simulated digital wallet and peer-to-peer payment platform built to demonstrate end-to-end application development, DevOps, cloud infrastructure, security, CI/CD and observability.
+PayFlow is a small simulated digital wallet built to demonstrate application
+engineering. It supports INR-only demo wallets, simulated top-ups, transfers,
+rule-based fraud decisions, transaction history, and audit records.
 
-All financial transactions use dummy INR. No real banking, UPI or payment integration is involved.
+**Dummy-money disclaimer:** PayFlow does not connect to banks, UPI, payment
+gateways, or real financial accounts. All balances and transactions are
+fictional.
 
-## Architecture
+## Application architecture
 
-- Frontend: lightweight web application
-- Backend: Python, FastAPI and SQLAlchemy
-- Database: PostgreSQL
-- Containers: Docker and Docker Compose
-- CI: GitHub Actions
-- Cloud: AWS
-- Infrastructure as Code: Terraform
-- Orchestration: Kubernetes on Amazon EKS
-- Deployment: Helm and ArgoCD
-- Observability: Prometheus, Grafana and Loki
+```text
+React + TypeScript browser app
+        |                     |
+        v                     v
+Auth & Wallet API        Transaction API -----> Fraud API
+        |                     |
+        +----------+----------+
+                   v
+              PostgreSQL
+```
 
-## Application Features
+- **Auth & Wallet** (`services/auth-wallet/`, port 8000): registration, scrypt
+  password hashes, JWT login, user profile, wallet creation and simulated
+  idempotent top-ups.
+- **Transaction** (`services/transaction/`, port 8001): authenticated
+  wallet-to-wallet transfers, idempotency, row-locked wallet updates,
+  transaction history, audit records, and double-entry ledger writes.
+- **Fraud** (`services/fraud/`, port 8002): stateless configurable rules that
+  allow, review, or block transfer requests. The transaction API fails closed
+  if this service is unavailable.
+- **Frontend** (`frontend/`): responsive React + TypeScript wallet dashboard.
+- **Database** (`database/`): PostgreSQL schemas `auth_wallet` and
+  `transactions`, managed by Alembic. Services do not create tables at startup.
+- **Shared package** (`services/shared/`): SQLAlchemy mappings, token/password
+  utilities, and correlation-ID middleware used by the backend services.
 
-- User registration and JWT authentication
-- Wallet creation and balance
-- Simulated wallet top-up
-- Peer-to-peer wallet transfers
-- Double-entry transaction ledger
-- Idempotent transfer requests
-- Rule-based fraud detection
-- Transaction history and audit logging
+The test suites use isolated in-memory SQLite databases to avoid requiring a
+local PostgreSQL server during tests. PostgreSQL remains the application
+database, and wallet row locks and migrations must be exercised against
+PostgreSQL for production deployment.
 
-## Project Structure
+## Technology stack
 
-- `frontend/` - frontend application
-- `services/` - backend microservices
-- `database/` - database migrations
-- `tests/` - automated tests
-- `docker/` - container-related configuration
-- `infra/terraform/` - AWS infrastructure
-- `k8s/` - Kubernetes manifests
-- `helm/` - Helm charts
-- `gitops/` - ArgoCD configuration
-- `scripts/` - development and automation scripts
+- Python 3.13.7, FastAPI, Pydantic Settings, SQLAlchemy 2.x, Alembic
+- PostgreSQL with Psycopg 3
+- pytest, pytest-cov, Ruff
+- React, TypeScript, Vite
 
-## Development
+## Local prerequisites
 
-The application will run locally using Docker Compose.
+- Python **3.13.7**
+- Node.js 20 or newer with npm
+- A running PostgreSQL server and a database/user configured in `DATABASE_URL`
 
-```bash
-docker compose up --build
+Create a local database using your PostgreSQL administration tools. For
+example, a database named `payflow` should be owned by the account in the
+connection URL. No Docker or external payment credentials are needed.
+
+## Environment setup and migrations
+
+From the repository root in PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Put the generated value in `JWT_SECRET_KEY` in `.env`, and set
+`DATABASE_URL` to your local PostgreSQL connection. The checked-in example
+contains placeholders only. The same JWT secret must be used by Auth & Wallet
+and Transaction.
+
+Create one Python environment and install each service's dependencies. Run
+each install from that service's directory because its requirements file
+references the local shared package:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+Set-Location services\auth-wallet
+python -m pip install -r requirements.txt
+Set-Location ..\fraud
+python -m pip install -r requirements.txt
+Set-Location ..\transaction
+python -m pip install -r requirements.txt
+Set-Location ..\..
+```
+
+Apply the initial database migration from the repository root:
+
+```powershell
+python -m alembic -c database\alembic.ini upgrade head
+```
+
+## Run the backend services
+
+Start each command in its own terminal after activating `.venv` from the
+repository root. Each service loads the root `.env` file.
+
+```powershell
+Set-Location services\auth-wallet
+uvicorn app.main:app --reload --port 8000
+```
+
+```powershell
+Set-Location services\transaction
+uvicorn app.main:app --reload --port 8001
+```
+
+```powershell
+Set-Location services\fraud
+uvicorn app.main:app --reload --port 8002
+```
+
+FastAPI's interactive API documentation is available at
+`http://localhost:8000/docs`, `http://localhost:8001/docs`, and
+`http://localhost:8002/docs`.
+
+## Run the frontend
+
+In another terminal:
+
+```powershell
+Set-Location frontend
+Copy-Item .env.example .env
+npm install
+npm run dev
+```
+
+Open the Vite URL (normally `http://localhost:5173`). The frontend API
+addresses can be changed with `VITE_AUTH_API_URL` and
+`VITE_TRANSACTION_API_URL` in `frontend/.env`.
+
+## API summary
+
+All JSON APIs use `/api/v1` except health checks and the internal Fraud
+endpoint.
+
+| Service | Method | Endpoint | Purpose |
+| --- | --- | --- | --- |
+| Auth & Wallet | `POST` | `/api/v1/auth/register` | Register a user and create an INR wallet |
+| Auth & Wallet | `POST` | `/api/v1/auth/login` | Receive a short-lived JWT access token |
+| Auth & Wallet | `GET` | `/api/v1/users/me` | Get the authenticated user's profile |
+| Auth & Wallet | `GET` | `/api/v1/wallet` | Get the authenticated user's wallet |
+| Auth & Wallet | `POST` | `/api/v1/wallet/topups` | Add simulated funds; requires `Idempotency-Key` |
+| Transaction | `POST` | `/api/v1/transfers` | Transfer funds; requires JWT and `Idempotency-Key` |
+| Transaction | `GET` | `/api/v1/transactions` | List the user's paginated wallet activity |
+| Transaction | `GET` | `/api/v1/transactions/{transaction_id}` | Get an involved transaction |
+| Fraud | `POST` | `/internal/v1/fraud/evaluate` | Evaluate a transfer using configured rules |
+| All services | `GET` | `/healthz` | Liveness check |
+| Auth & Wallet / Transaction | `GET` | `/readyz` | Check PostgreSQL connectivity |
+| Fraud | `GET` | `/readyz` | Check service readiness |
+
+Transfers use database wallet locks and commit the sender debit, receiver
+credit, ledger entries, and audit record together. Fraud `review` records a
+pending transaction without moving money; `block` records and rejects it.
+Transaction history can be filtered with `status`, `start_date`, and
+`end_date`; pagination uses `page` and `page_size`.
+
+## Tests, coverage, and lint
+
+Run each service's test suite from that service directory:
+
+```powershell
+Set-Location services\auth-wallet
+python -m pytest -q -p no:cacheprovider --cov=app --cov-report=term-missing --cov-fail-under=80
+Set-Location ..\fraud
+python -m pytest -q -p no:cacheprovider --cov=app --cov-report=term-missing --cov-fail-under=80
+Set-Location ..\transaction
+python -m pytest -q -p no:cacheprovider --cov=app --cov-report=term-missing --cov-fail-under=80
+```
+
+Run Ruff from the repository root:
+
+```powershell
+python -m ruff check services database
+```
+
+Build the frontend with `npm run build` from `frontend/`. Tests do not require
+an AWS account or a real PostgreSQL server.
