@@ -47,30 +47,50 @@ async function request<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
-  const response = await fetch(`${baseUrl}${path}`, {
-    ...options,
-    headers: {
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...options.headers,
-    },
-  });
-  const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
-    const detail =
-      typeof payload === "object" &&
-      payload !== null &&
-      "detail" in payload
-        ? payload.detail
-        : "Request failed";
-    if (typeof detail === "string") {
-      throw new Error(detail);
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 12_000);
+  try {
+    const response = await fetch(`${baseUrl}${path}`, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...options.headers,
+      },
+    });
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (controller.signal.aborted) throw error;
+      payload = null;
     }
-    if (typeof detail === "object" && detail !== null && "message" in detail) {
-      throw new Error(String(detail.message));
+    if (!response.ok) {
+      const detail =
+        typeof payload === "object" &&
+        payload !== null &&
+        "detail" in payload
+          ? payload.detail
+          : "Request failed";
+      if (typeof detail === "string") {
+        throw new Error(detail);
+      }
+      if (typeof detail === "object" && detail !== null && "message" in detail) {
+        throw new Error(String(detail.message));
+      }
+      throw new Error("Request failed. Please try again.");
     }
-    throw new Error("Request failed. Please try again.");
+    return payload as T;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(
+        "Request timed out. Check that the services and database are running.",
+      );
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeoutId);
   }
-  return payload as T;
 }
 
 function authHeaders(token: string): HeadersInit {

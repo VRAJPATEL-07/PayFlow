@@ -1,6 +1,10 @@
-from fastapi import FastAPI
+import logging
+
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from payflow_shared.middleware import add_correlation_id_middleware
+from sqlalchemy.exc import OperationalError
 
 from app.api.auth import router as auth_router
 from app.api.auth import users_router
@@ -9,6 +13,21 @@ from app.api.wallet import router as wallet_router
 from app.config import settings
 
 app = FastAPI(title="PayFlow Auth & Wallet")
+logger = logging.getLogger(__name__)
+
+
+@app.exception_handler(OperationalError)
+async def database_unavailable_handler(
+    _request: Request,
+    error: OperationalError,
+) -> JSONResponse:
+    logger.warning("Database operation failed (%s)", type(error).__name__)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database unavailable"},
+    )
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,

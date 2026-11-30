@@ -59,6 +59,14 @@ Create a local database using your PostgreSQL administration tools. For
 example, a database named `payflow` should be owned by the account in the
 connection URL. No Docker or external payment credentials are needed.
 
+The included Docker Compose PostgreSQL service is also available for local
+development. It publishes PostgreSQL on `127.0.0.1:25432` (rather than the
+default `5432`). When using that service with commands run from the host, set
+`DATABASE_URL` in `.env` to
+`postgresql+psycopg://payflow:payflow-local-dev-only@127.0.0.1:25432/payflow`.
+The Compose services use their internal PostgreSQL address and do not depend on
+this host-side URL.
+
 ## Environment setup and migrations
 
 From the repository root in PowerShell:

@@ -1,0 +1,186 @@
+name: PayFlow CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: payflow-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  lint:
+    name: Python Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Ruff
+        run: python -m pip install "ruff>=0.9,<1.0"
+
+      - name: Run Ruff
+        run: ruff check services
+
+  test-auth-wallet:
+    name: Auth and Wallet Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: services/auth-wallet/requirements.txt
+
+      - name: Install dependencies
+        working-directory: services/auth-wallet
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run Auth and Wallet tests
+        working-directory: services/auth-wallet
+        run: python -m pytest -q
+
+  test-fraud:
+    name: Fraud Service Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: services/fraud/requirements.txt
+
+      - name: Install dependencies
+        working-directory: services/fraud
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run Fraud tests
+        working-directory: services/fraud
+        run: python -m pytest -q
+
+  test-transaction:
+    name: Transaction Service Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: services/transaction/requirements.txt
+
+      - name: Install dependencies
+        working-directory: services/transaction
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run Transaction tests
+        working-directory: services/transaction
+        run: python -m pytest -q
+
+  frontend-build:
+    name: Frontend Production Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+  docker-build:
+    name: Docker Image Builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Auth and Wallet image
+        run: |
+          docker build \
+            --file docker/Dockerfile.python \
+            --build-arg SERVICE_DIR=auth-wallet \
+            --tag payflow-auth-wallet:ci .
+
+      - name: Build Transaction image
+        run: |
+          docker build \
+            --file docker/Dockerfile.python \
+            --build-arg SERVICE_DIR=transaction \
+            --tag payflow-transaction:ci .
+
+      - name: Build Fraud image
+        run: |
+          docker build \
+            --file docker/Dockerfile.python \
+            --build-arg SERVICE_DIR=fraud \
+            --tag payflow-fraud:ci .
+
+      - name: Build Migration image
+        run: |
+          docker build \
+            --file docker/Dockerfile.python \
+            --build-arg SERVICE_DIR=auth-wallet \
+            --tag payflow-migrate:ci .
+
+      - name: Build Frontend image
+        run: |
+          docker build \
+            --file docker/Dockerfile.frontend \
+            --build-arg VITE_AUTH_API_URL=http://localhost:18000 \
+            --build-arg VITE_TRANSACTION_API_URL=http://localhost:18001 \
+            --tag payflow-frontend:ci .
