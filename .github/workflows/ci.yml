@@ -1,4 +1,4 @@
-name: PayFlow CI
+﻿name: PayFlow CI
 
 on:
   push:
@@ -141,9 +141,13 @@ jobs:
         run: npm run build
 
   docker-build:
-    name: Docker Image Builds and Security Scans
+    name: Docker Build, Security Scan and ECR Push
     runs-on: ubuntu-latest
     timeout-minutes: 45
+
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - name: Checkout repository
@@ -229,3 +233,40 @@ jobs:
           format: table
           severity: CRITICAL,HIGH
           exit-code: '0'
+
+      # AWS authentication using GitHub OIDC
+      - name: Configure AWS credentials
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Authenticate Docker with Amazon ECR
+      - name: Login to Amazon ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Push all five images with commit SHA and latest tags
+      - name: Tag and Push Images to Amazon ECR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          for image in \
+            payflow-auth-wallet \
+            payflow-transaction \
+            payflow-fraud \
+            payflow-migrate \
+            payflow-frontend
+          do
+            echo "Pushing ${image}..."
+
+            docker tag "${image}:ci" "${REGISTRY}/${image}:${IMAGE_TAG}"
+            docker tag "${image}:ci" "${REGISTRY}/${image}:latest"
+
+            docker push "${REGISTRY}/${image}:${IMAGE_TAG}"
+            docker push "${REGISTRY}/${image}:latest"
+          done
