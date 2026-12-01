@@ -185,8 +185,8 @@ jobs:
         run: |
           docker build \
             --file docker/Dockerfile.frontend \
-            --build-arg VITE_AUTH_API_URL=http://localhost:18000 \
-            --build-arg VITE_TRANSACTION_API_URL=http://localhost:18001 \
+            --build-arg VITE_AUTH_API_URL= \
+            --build-arg VITE_TRANSACTION_API_URL= \
             --tag payflow-frontend:ci .
 
       - name: Scan Auth and Wallet image
@@ -234,50 +234,9 @@ jobs:
           severity: CRITICAL,HIGH
           exit-code: '0'
 
-      - name: Debug GitHub repository and branch
-        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
-        run: |
-          echo "Repository: $GITHUB_REPOSITORY"
-          echo "Branch ref: $GITHUB_REF"
-          echo "Event: $GITHUB_EVENT_NAME"
-
-  
-      - name: Debug OIDC token claims
-        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
-        run: |
-          OIDC_RESPONSE=$(curl -sS \
-            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
-
-          OIDC_TOKEN=$(echo "$OIDC_RESPONSE" | jq -r '.value')
-
-          TOKEN="$OIDC_TOKEN" python3 - <<'PY'
-          import os
-          import json
-          import base64
-
-          token = os.environ["TOKEN"]
-          payload = token.split(".")[1]
-          payload += "=" * (-len(payload) % 4)
-
-          claims = json.loads(
-              base64.urlsafe_b64decode(payload)
-          )
-
-          for key in [
-              "iss",
-              "aud",
-              "sub",
-              "repository",
-              "repository_owner",
-              "ref",
-              "event_name"
-          ]:
-              print(f"{key}: {claims.get(key)}")
-          PY
       # AWS authentication using GitHub OIDC
       - name: Configure AWS credentials
-        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/feature/app-foundation' || github.ref == 'refs/heads/feature/terraform-foundation')
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
@@ -285,13 +244,13 @@ jobs:
 
       # Authenticate Docker with Amazon ECR
       - name: Login to Amazon ECR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/feature/app-foundation' || github.ref == 'refs/heads/feature/terraform-foundation')
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
       # Push all five images with commit SHA and latest tags
       - name: Tag and Push Images to Amazon ECR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/feature/app-foundation' || github.ref == 'refs/heads/feature/terraform-foundation')
         env:
           REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}

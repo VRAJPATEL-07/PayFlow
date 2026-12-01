@@ -189,3 +189,187 @@ python -m ruff check services database
 
 Build the frontend with `npm run build` from `frontend/`. Tests do not require
 an AWS account or a real PostgreSQL server.
+
+## Infrastructure as Code — Terraform & AWS
+
+### Terraform Setup
+
+PayFlow infrastructure is managed using Terraform.
+
+- **Terraform version:** 1.15.8
+- **AWS provider:** 6.74.0
+- **AWS Region:** `ap-south-1` (Mumbai)
+- **Environment:** `dev`
+- **State backend:** Amazon S3
+- **State locking:** Native S3 lockfile (`use_lockfile = true`)
+
+#### Remote State Configuration
+
+Terraform state is stored remotely in:
+
+- **S3 bucket:** `payflow-terraform-state-156676312659`
+- **State key:** `payflow/dev/terraform.tfstate`
+- **Encryption:** AES-256 (SSE-S3)
+- **Versioning:** Enabled
+- **Public access:** Blocked
+
+The remote backend allows Terraform state to be maintained outside the local development machine.
+
+### AWS Network Architecture
+
+The PayFlow development environment uses a custom VPC distributed across two Availability Zones.
+
+| Component | Configuration |
+|---|---|
+| VPC CIDR | `10.0.0.0/16` |
+| Availability Zones | `ap-south-1a`, `ap-south-1b` |
+| Public subnets | 2 |
+| Private subnets | 2 |
+| Internet Gateway | 1 |
+| Public route table | 1 |
+| Private route tables | 2 |
+
+#### VPC Resource Details
+
+- **VPC ID:** `vpc-03c0967bfe32ba5b4`
+- **Internet Gateway ID:** `igw-0803cb799cd14257e`
+
+#### Subnet Allocation
+
+| Subnet | Availability Zone | CIDR | Type |
+|---|---|---|---|
+| Public 1 | ap-south-1a | `10.0.1.0/24` | Public |
+| Public 2 | ap-south-1b | `10.0.2.0/24` | Public |
+| Private 1 | ap-south-1a | `10.0.11.0/24` | Private |
+| Private 2 | ap-south-1b | `10.0.12.0/24` | Private |
+
+#### Routing Configuration
+
+- Both public subnets are associated with the public route table.
+- The public route table has a default route (`0.0.0.0/0`) pointing to the Internet Gateway.
+- Each private subnet has its own route table.
+- Both private route tables have a default route (`0.0.0.0/0`) to the shared NAT Gateway.
+
+#### Private Subnet Egress
+
+One shared NAT Gateway is deployed in public subnet 1 (`ap-south-1a`), with an
+Elastic IP. Both private route tables send internet-bound traffic
+(`0.0.0.0/0`) through it. This provides outbound internet access for private
+resources without allowing internet-initiated connections to them.
+
+This lower-cost design is not highly available: both private subnets depend on
+the NAT Gateway in `ap-south-1a`, and traffic from `ap-south-1b` crosses AZs.
+
+AWS charges for each NAT Gateway hour and each GB processed, with possible
+additional data-transfer and public IPv4 charges. AWS's pricing example for
+this region shows $0.045 per hour per gateway and $0.045 per GB processed.
+That is about $32.85 per 730-hour month before usage charges. One NAT Gateway
+was selected to control learning costs; one per AZ would approximately double
+the fixed hourly gateway charge while improving AZ-level egress availability. See
+[AWS VPC pricing](https://aws.amazon.com/vpc/pricing/) and
+[NAT Gateway pricing](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-pricing.html).
+
+### Terraform Validation and Deployment
+
+The initial VPC deployment was completed successfully.
+
+- Terraform formatting: Passed
+- Terraform validation: Passed
+- Terraform plan: 13 resources to add
+- Terraform apply: 13 resources added, 0 changed, 0 destroyed
+- AWS CLI verification: VPC, subnets, route tables and associations verified
+- Remote Terraform state: Verified in S3
+- NAT milestone plan: 4 resources to add, 0 changed, 0 destroyed
+- NAT milestone apply: 4 resources added, 0 changed, 0 destroyed
+- NAT Gateway and both private default routes: Verified with AWS CLI
+
+### Current Infrastructure Status
+
+| Component | Status |
+|---|---|
+| Terraform S3 backend | Configured |
+| VPC | Deployed |
+| Internet Gateway | Deployed |
+| Public subnets | Deployed |
+| Private subnets | Deployed |
+| Route tables and associations | Deployed |
+| NAT Gateway and Elastic IP | Deployed |
+| Private subnet internet egress | Deployed; both private routes active |
+| Application load balancer, compute, database, and monitoring | Terraform configured; not deployed |
+
+### Phase 5 Application Infrastructure
+
+The Phase 5 Terraform configuration adds the application stack while preserving
+the deployed VPC, subnets, and shared NAT Gateway:
+
+- An internet-facing HTTP Application Load Balancer routes frontend requests
+  to the frontend container and `/api/v1/auth*`, `/api/v1/users*`, and
+  `/api/v1/wallet*` to Auth & Wallet. `/api/v1/transfers*` and
+  `/api/v1/transactions*` go to Transaction.
+- A private EC2 Auto Scaling group runs two `t3.small` instances by default
+  across both private subnets and can scale to four. Instances use encrypted
+  EBS, IMDSv2, Systems Manager access, and no public IP or SSH ingress.
+- PostgreSQL 16.16 runs in a private, single-AZ `db.t4g.micro` RDS instance
+  with encrypted 20 GiB gp3 storage, a one-day backup window, deletion
+  protection, and an RDS-managed master password.
+- The bootstrap creates a separate `payflow_app` database role with
+  application table permissions. Application containers receive only that
+  role's credentials; the RDS master credential is reserved for migrations.
+- ECR tags are resolved to image digests in the launch template. A newly
+  published image therefore requires a refreshed Terraform plan and apply to
+  roll out; instances do not silently follow a mutable tag.
+- CloudWatch retains application and bootstrap logs for seven days and has
+  unhealthy-target alarms for all three ALB target groups.
+
+The latest Terraform plan for this configuration reported **39 resources to
+add, 0 to change, and 0 to destroy**. The VPC/NAT resources were preserved.
+This plan has not been applied; the Phase 5 resources are **not deployed**.
+The existing ECR frontend image must also be rebuilt and published by CI with
+the same-origin API configuration before deployment. Do not deploy the older
+frontend image, which contains localhost API URLs.
+
+#### Application secret setup
+
+After an approved apply, Terraform outputs the secret ARN as
+`application_secret_arn`. Populate that Secrets Manager secret outside
+Terraform with a JSON object containing:
+
+```json
+{
+  "JWT_SECRET_KEY": "<generated value of at least 32 characters>",
+  "DB_PASSWORD": "<generated value of at least 32 characters>"
+}
+```
+
+Generate separate URL-safe values locally (for example,
+`python -c "import secrets; print(secrets.token_urlsafe(48))"`), then set the
+secret value through AWS Secrets Manager. Do not paste credentials into chat,
+commit them, put them in Terraform variables/state, or place them in user data.
+EC2 retrieves them at startup and keeps the resulting environment files
+readable only by root. The containers receive the application database role,
+not the RDS master credential.
+
+#### Security and cost notes
+
+The ALB currently accepts **HTTP only** because no domain or certificate was
+provided. Do not use this deployment for real accounts or sensitive traffic:
+credentials and session data are not encrypted between browsers and the ALB.
+Configure a domain, ACM certificate, and HTTPS listener before any broader use.
+PayFlow remains a simulated-money learning project and does not process real
+payments.
+
+The rough full-time estimate for the NAT Gateway, ALB, two `t3.small` instances,
+single-AZ RDS, and baseline storage is **about $100–$120/month**. This is not a
+quote and excludes or varies with NAT/data transfer, ALB capacity units,
+public IPv4, log ingestion, backups, scaling, and taxes. The shared NAT's
+availability and cross-AZ cost tradeoffs are described above.
+
+#### Review and deployment
+
+From `infra/terraform`, run `terraform fmt -check -recursive`,
+`terraform validate`, then `terraform plan`. Review every action and confirm
+the existing network resources are unchanged. Apply only the exact reviewed
+plan after explicit approval; do not apply a stale plan after the ECR image
+changes. After deployment, populate the application secret and verify target
+health, application logs, database connectivity, and a no-drift Terraform
+plan.
