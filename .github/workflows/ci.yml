@@ -234,6 +234,13 @@ jobs:
           severity: CRITICAL,HIGH
           exit-code: '0'
 
+      - name: Debug GitHub repository and branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
+        run: |
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch ref: $GITHUB_REF"
+          echo "Event: $GITHUB_EVENT_NAME"
+
       # AWS authentication using GitHub OIDC
       - name: Configure AWS credentials
         if: github.event_name == 'push' && github.ref == 'refs/heads/feature/app-foundation'
