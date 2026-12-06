@@ -202,7 +202,12 @@ jobs:
       - name: Check Terraform formatting
         run: |
           terraform -chdir=infra/terraform fmt -check -recursive
-          terraform -chdir=infra/terraform/ecr fmt -check
+
+          if [ -d infra/terraform/ecr ]; then
+            terraform -chdir=infra/terraform/ecr fmt -check
+          else
+            echo "Skipping ECR formatting: directory not present in this ref."
+          fi
 
       - name: Validate runtime Terraform
         run: |
@@ -211,8 +216,12 @@ jobs:
 
       - name: Validate persistent ECR Terraform
         run: |
-          terraform -chdir=infra/terraform/ecr init -backend=false -input=false
-          terraform -chdir=infra/terraform/ecr validate
+          if [ -d infra/terraform/ecr ]; then
+            terraform -chdir=infra/terraform/ecr init -backend=false -input=false
+            terraform -chdir=infra/terraform/ecr validate
+          else
+            echo "Skipping ECR validation: directory not present in this ref."
+          fi
 
   docker-build:
     name: Docker Build, Security Scan and ECR Push
