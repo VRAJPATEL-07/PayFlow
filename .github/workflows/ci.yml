@@ -94,6 +94,23 @@ jobs:
     name: Transaction Service Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      PAYFLOW_TEST_DATABASE_URL: postgresql+psycopg://payflow@127.0.0.1:5432/payflow_test
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: payflow_test
+          POSTGRES_USER: payflow
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U payflow -d payflow_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     steps:
       - name: Checkout repository
@@ -111,6 +128,29 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+
+      - name: Wait for PostgreSQL readiness
+        working-directory: services/transaction
+        run: |
+          python - <<'PY'
+          import os
+          import time
+
+          import psycopg
+
+          database_url = os.environ["PAYFLOW_TEST_DATABASE_URL"].replace(
+              "postgresql+psycopg://", "postgresql://", 1
+          )
+          for attempt in range(30):
+              try:
+                  with psycopg.connect(database_url, connect_timeout=2):
+                      print("PostgreSQL is ready.")
+                  break
+              except psycopg.OperationalError:
+                  if attempt == 29:
+                      raise SystemExit("PostgreSQL readiness check timed out")
+                  time.sleep(2)
+          PY
 
       - name: Run Transaction tests
         working-directory: services/transaction
@@ -136,9 +176,42 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      - name: Run frontend tests
+        working-directory: frontend
+        run: npm test
+
       - name: Build frontend
         working-directory: frontend
         run: npm run build
+
+  terraform-validation:
+    name: Terraform Formatting and Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.15.8"
+
+      - name: Check Terraform formatting
+        run: |
+          terraform -chdir=infra/terraform fmt -check -recursive
+          terraform -chdir=infra/terraform/ecr fmt -check
+
+      - name: Validate runtime Terraform
+        run: |
+          terraform -chdir=infra/terraform init -backend=false -input=false
+          terraform -chdir=infra/terraform validate
+
+      - name: Validate persistent ECR Terraform
+        run: |
+          terraform -chdir=infra/terraform/ecr init -backend=false -input=false
+          terraform -chdir=infra/terraform/ecr validate
 
   docker-build:
     name: Docker Build, Security Scan and ECR Push
