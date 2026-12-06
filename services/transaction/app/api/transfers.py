@@ -138,6 +138,29 @@ def _response_for_existing(
     return _transaction_response(record, db)
 
 
+def _existing_transfer_response(
+    actor_user_id: str,
+    idempotency_key: str,
+    request_hash: str,
+    db: Session,
+    response: Response,
+) -> TransactionResponse | None:
+    record = db.scalar(
+        select(TransactionRecord).where(
+            TransactionRecord.actor_user_id == actor_user_id,
+            TransactionRecord.idempotency_key == idempotency_key,
+        )
+    )
+    if record is None:
+        return None
+    if record.kind != "transfer":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Idempotency key was already used for another operation",
+        )
+    return _response_for_existing(record, request_hash, db, response)
+
+
 @router.post(
     "/transfers",
     response_model=TransactionResponse,
@@ -162,19 +185,15 @@ def create_transfer(
         )
     receiver_email = str(body.receiver_email).lower()
     request_hash = _request_fingerprint(receiver_email, body.amount, body.currency)
-    previous = db.scalar(
-        select(TransactionRecord).where(
-            TransactionRecord.actor_user_id == user.id,
-            TransactionRecord.idempotency_key == idempotency_key,
-        )
+    existing_response = _existing_transfer_response(
+        user.id,
+        idempotency_key,
+        request_hash,
+        db,
+        response,
     )
-    if previous is not None:
-        if previous.kind != "transfer":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Idempotency key was already used for another operation",
-            )
-        return _response_for_existing(previous, request_hash, db, response)
+    if existing_response is not None:
+        return existing_response
 
     sender_wallet = db.scalar(select(Wallet).where(Wallet.user_id == user.id))
     if sender_wallet is None:
@@ -199,6 +218,32 @@ def create_transfer(
             status_code=status.HTTP_404_NOT_FOUND, detail="Recipient wallet not found"
         )
 
+    wallet_ids = sorted([sender_wallet.id, receiver_wallet.id])
+    locked_wallets = db.scalars(
+        select(Wallet)
+        .where(Wallet.id.in_(wallet_ids))
+        .order_by(Wallet.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    locked_by_id = {wallet.id: wallet for wallet in locked_wallets}
+    sender_wallet = locked_by_id.get(sender_wallet.id)
+    receiver_wallet = locked_by_id.get(receiver_wallet.id)
+    if sender_wallet is None or receiver_wallet is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Wallet not found"
+        )
+
+    existing_response = _existing_transfer_response(
+        user.id,
+        idempotency_key,
+        request_hash,
+        db,
+        response,
+    )
+    if existing_response is not None:
+        return existing_response
+
     recent_cutoff = datetime.now(UTC) - timedelta(hours=1)
     recent_transfers = db.scalar(
         select(func.count(TransactionRecord.id)).where(
@@ -216,22 +261,6 @@ def create_transfer(
         ),
         request.state.correlation_id,
     )
-
-    wallet_ids = sorted([sender_wallet.id, receiver_wallet.id])
-    locked_wallets = db.scalars(
-        select(Wallet)
-        .where(Wallet.id.in_(wallet_ids))
-        .order_by(Wallet.id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    ).all()
-    locked_by_id = {wallet.id: wallet for wallet in locked_wallets}
-    sender_wallet = locked_by_id.get(sender_wallet.id)
-    receiver_wallet = locked_by_id.get(receiver_wallet.id)
-    if sender_wallet is None or receiver_wallet is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Wallet not found"
-        )
 
     transfer_status = {
         "allow": "completed",
@@ -258,23 +287,19 @@ def create_transfer(
         db.flush()
     except IntegrityError:
         db.rollback()
-        previous = db.scalar(
-            select(TransactionRecord).where(
-                TransactionRecord.actor_user_id == user.id,
-                TransactionRecord.idempotency_key == idempotency_key,
-            )
+        existing_response = _existing_transfer_response(
+            user.id,
+            idempotency_key,
+            request_hash,
+            db,
+            response,
         )
-        if previous is None:
+        if existing_response is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Transfer could not be completed",
             ) from None
-        if previous.kind != "transfer":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Idempotency key was already used for another operation",
-            ) from None
-        return _response_for_existing(previous, request_hash, db, response)
+        return existing_response
 
     if transaction.status == "failed":
         db.add(
@@ -336,18 +361,19 @@ def create_transfer(
         db.commit()
     except IntegrityError:
         db.rollback()
-        previous = db.scalar(
-            select(TransactionRecord).where(
-                TransactionRecord.actor_user_id == user.id,
-                TransactionRecord.idempotency_key == idempotency_key,
-            )
+        existing_response = _existing_transfer_response(
+            user.id,
+            idempotency_key,
+            request_hash,
+            db,
+            response,
         )
-        if previous is None:
+        if existing_response is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Transfer could not be completed",
             ) from None
-        return _response_for_existing(previous, request_hash, db, response)
+        return existing_response
 
     if fraud_result.decision == "block":
         raise HTTPException(

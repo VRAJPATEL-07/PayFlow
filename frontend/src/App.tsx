@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 
 import { api } from "./api";
 import type { Transaction, TransactionPage, User, Wallet } from "./api";
+import { generateUuidV4 } from "./uuid";
 
 type AuthMode = "login" | "register";
 type Notice = { kind: "success" | "error"; message: string };
@@ -118,12 +119,12 @@ export default function App() {
     if (!token) return;
     setLoading(true);
     setNotice(null);
-    const attempt =
-      topUpAttempt.current?.amount === topUpAmount
-        ? topUpAttempt.current
-        : { amount: topUpAmount, key: crypto.randomUUID() };
-    topUpAttempt.current = attempt;
     try {
+      const attempt =
+        topUpAttempt.current?.amount === topUpAmount
+          ? topUpAttempt.current
+          : { amount: topUpAmount, key: generateUuidV4() };
+      topUpAttempt.current = attempt;
       await api.topUp(token, topUpAmount, attempt.key);
       topUpAttempt.current = null;
       setTopUpAmount("");
@@ -141,18 +142,18 @@ export default function App() {
     if (!token) return;
     setLoading(true);
     setNotice(null);
-    const normalizedEmail = receiverEmail.trim().toLowerCase();
-    const attempt =
-      transferAttempt.current?.receiver === normalizedEmail &&
-      transferAttempt.current.amount === transferAmount
-        ? transferAttempt.current
-        : {
-            receiver: normalizedEmail,
-            amount: transferAmount,
-            key: crypto.randomUUID(),
-          };
-    transferAttempt.current = attempt;
     try {
+      const normalizedEmail = receiverEmail.trim().toLowerCase();
+      const attempt =
+        transferAttempt.current?.receiver === normalizedEmail &&
+        transferAttempt.current.amount === transferAmount
+          ? transferAttempt.current
+          : {
+              receiver: normalizedEmail,
+              amount: transferAmount,
+              key: generateUuidV4(),
+            };
+      transferAttempt.current = attempt;
       const result = await api.transfer(
         token,
         normalizedEmail,
