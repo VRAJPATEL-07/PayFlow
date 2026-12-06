@@ -1,0 +1,111 @@
+name: payflow
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: payflow
+      POSTGRES_PASSWORD: payflow-local-dev-only
+      POSTGRES_DB: payflow
+    ports:
+      - "127.0.0.1:25432:5432"
+    volumes:
+      - payflow_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payflow -d payflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  migrate:
+    working_dir: /app
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.python
+      args:
+        SERVICE_DIR: auth-wallet
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://payflow:payflow-local-dev-only@postgres:5432/payflow
+    command: ["alembic", "-c", "/app/database/alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  auth-wallet:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.python
+      args:
+        SERVICE_DIR: auth-wallet
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://payflow:payflow-local-dev-only@postgres:5432/payflow
+      CORS_ORIGINS: http://localhost:5174,http://127.0.0.1:5174
+      APPLICATION_ENVIRONMENT: development
+    ports:
+      - "127.0.0.1:18000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  fraud:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.python
+      args:
+        SERVICE_DIR: fraud
+    env_file:
+      - .env
+    environment:
+      APPLICATION_ENVIRONMENT: development
+    ports:
+      - "127.0.0.1:18002:8000"
+    restart: unless-stopped
+
+  transaction:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.python
+      args:
+        SERVICE_DIR: transaction
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://payflow:payflow-local-dev-only@postgres:5432/payflow
+      FRAUD_SERVICE_URL: http://fraud:8000
+      CORS_ORIGINS: http://localhost:5174,http://127.0.0.1:5174
+      APPLICATION_ENVIRONMENT: development
+    ports:
+      - "127.0.0.1:18001:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      fraud:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.frontend
+      args:
+        VITE_AUTH_API_URL: http://localhost:18000
+        VITE_TRANSACTION_API_URL: http://localhost:18001
+    ports:
+      - "127.0.0.1:5174:80"
+    depends_on:
+      auth-wallet:
+        condition: service_healthy
+      transaction:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  payflow_postgres_data:

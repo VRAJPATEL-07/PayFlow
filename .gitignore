@@ -36,4 +36,5 @@ Thumbs.db
 
 # Logs
 *.log
-'@ | Set-Content -Path .gitignore
+.ruff_cache/
+*.egg-info/

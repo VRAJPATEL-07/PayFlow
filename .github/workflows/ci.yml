@@ -1,0 +1,355 @@
+﻿name: PayFlow CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: payflow-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  lint:
+    name: Python Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Ruff
+        run: python -m pip install "ruff>=0.9,<1.0"
+
+      - name: Run Ruff
+        run: ruff check services
+
+  test-auth-wallet:
+    name: Auth and Wallet Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: services/auth-wallet/requirements.txt
+
+      - name: Install dependencies
+        working-directory: services/auth-wallet
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run Auth and Wallet tests
+        working-directory: services/auth-wallet
+        run: python -m pytest -q
+
+  test-fraud:
+    name: Fraud Service Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: services/fraud/requirements.txt
+
+      - name: Install dependencies
+        working-directory: services/fraud
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run Fraud tests
+        working-directory: services/fraud
+        run: python -m pytest -q
+
+  test-transaction:
+    name: Transaction Service Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PAYFLOW_TEST_DATABASE_URL: postgresql+psycopg://payflow@127.0.0.1:5432/payflow_test
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: payflow_test
+          POSTGRES_USER: payflow
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U payflow -d payflow_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: services/transaction/requirements.txt
+
+      - name: Install dependencies
+        working-directory: services/transaction
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Wait for PostgreSQL readiness
+        working-directory: services/transaction
+        run: |
+          python - <<'PY'
+          import os
+          import time
+
+          import psycopg
+
+          database_url = os.environ["PAYFLOW_TEST_DATABASE_URL"].replace(
+              "postgresql+psycopg://", "postgresql://", 1
+          )
+          for attempt in range(30):
+              try:
+                  with psycopg.connect(database_url, connect_timeout=2):
+                      print("PostgreSQL is ready.")
+                  break
+              except psycopg.OperationalError:
+                  if attempt == 29:
+                      raise SystemExit("PostgreSQL readiness check timed out")
+                  time.sleep(2)
+          PY
+
+      - name: Run Transaction tests
+        working-directory: services/transaction
+        run: python -m pytest -q
+
+  frontend-build:
+    name: Frontend Production Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Run frontend tests
+        working-directory: frontend
+        run: npm test
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+  terraform-validation:
+    name: Terraform Formatting and Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.15.8"
+
+      - name: Check Terraform formatting
+        run: |
+          terraform -chdir=infra/terraform fmt -check -recursive
+
+          if [ -d infra/terraform/ecr ]; then
+            terraform -chdir=infra/terraform/ecr fmt -check
+          else
+            echo "Skipping ECR formatting: directory not present in this ref."
+          fi
+
+      - name: Validate runtime Terraform
+        run: |
+          terraform -chdir=infra/terraform init -backend=false -input=false
+          terraform -chdir=infra/terraform validate
+
+      - name: Validate persistent ECR Terraform
+        run: |
+          if [ -d infra/terraform/ecr ]; then
+            terraform -chdir=infra/terraform/ecr init -backend=false -input=false
+            terraform -chdir=infra/terraform/ecr validate
+          else
+            echo "Skipping ECR validation: directory not present in this ref."
+          fi
+
+  docker-build:
+    name: Docker Build, Security Scan and ECR Push
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Auth and Wallet image
+        run: |
+          docker build \
+            --file docker/Dockerfile.python \
+            --build-arg SERVICE_DIR=auth-wallet \
+            --tag payflow-auth-wallet:ci .
+
+      - name: Build Transaction image
+        run: |
+          docker build \
+            --file docker/Dockerfile.python \
+            --build-arg SERVICE_DIR=transaction \
+            --tag payflow-transaction:ci .
+
+      - name: Build Fraud image
+        run: |
+          docker build \
+            --file docker/Dockerfile.python \
+            --build-arg SERVICE_DIR=fraud \
+            --tag payflow-fraud:ci .
+
+      - name: Build Migration image
+        run: |
+          docker build \
+            --file docker/Dockerfile.python \
+            --build-arg SERVICE_DIR=auth-wallet \
+            --tag payflow-migrate:ci .
+
+      - name: Build Frontend image
+        run: |
+          docker build \
+            --file docker/Dockerfile.frontend \
+            --build-arg VITE_AUTH_API_URL= \
+            --build-arg VITE_TRANSACTION_API_URL= \
+            --tag payflow-frontend:ci .
+
+      - name: Scan Auth and Wallet image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: payflow-auth-wallet:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Scan Transaction image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: payflow-transaction:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Scan Fraud image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: payflow-fraud:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Scan Migration image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: payflow-migrate:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Scan Frontend image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: payflow-frontend:ci
+          format: table
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      # AWS authentication using GitHub OIDC
+      - name: Configure AWS credentials
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/feature/app-foundation' || github.ref == 'refs/heads/feature/terraform-foundation')
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Authenticate Docker with Amazon ECR
+      - name: Login to Amazon ECR
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/feature/app-foundation' || github.ref == 'refs/heads/feature/terraform-foundation')
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Push all five images with commit SHA and latest tags
+      - name: Tag and Push Images to Amazon ECR
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/feature/app-foundation' || github.ref == 'refs/heads/feature/terraform-foundation')
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          for image in \
+            payflow-auth-wallet \
+            payflow-transaction \
+            payflow-fraud \
+            payflow-migrate \
+            payflow-frontend
+          do
+            echo "Pushing ${image}..."
+
+            docker tag "${image}:ci" "${REGISTRY}/${image}:${IMAGE_TAG}"
+            docker tag "${image}:ci" "${REGISTRY}/${image}:latest"
+
+            docker push "${REGISTRY}/${image}:${IMAGE_TAG}"
+            docker push "${REGISTRY}/${image}:latest"
+          done
