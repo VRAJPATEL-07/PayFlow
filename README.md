@@ -1,4 +1,3 @@
-@'
 # PayFlow
 
 PayFlow is a small simulated digital wallet built to demonstrate application
@@ -37,10 +36,33 @@ Auth & Wallet API        Transaction API -----> Fraud API
 - **Shared package** (`services/shared/`): SQLAlchemy mappings, token/password
   utilities, and correlation-ID middleware used by the backend services.
 
-The test suites use isolated in-memory SQLite databases to avoid requiring a
-local PostgreSQL server during tests. PostgreSQL remains the application
-database, and wallet row locks and migrations must be exercised against
-PostgreSQL for production deployment.
+Most service tests use isolated in-memory SQLite databases. The Transaction
+service also has PostgreSQL-backed integration and concurrency tests, enabled
+by `PAYFLOW_TEST_DATABASE_URL`. Those tests create isolated schemas and remove
+them afterward; configure this variable only with a dedicated disposable test
+database, never an application or development database.
+
+## Terraform infrastructure
+
+The repository has two separate Terraform roots and remote state keys:
+
+- `infra/terraform/` defines the runtime foundation: a VPC with public and
+  private subnets, internet and shared NAT gateways, an HTTP Application Load
+  Balancer, private EC2 Auto Scaling instances, private encrypted PostgreSQL
+  RDS, IAM instance permissions, Secrets Manager integration, and CloudWatch
+  logging and alarms.
+- `infra/terraform/ecr/` defines the persistent ECR repositories for the
+  frontend, Auth & Wallet, Transaction, Fraud, and database migrations.
+
+The configured S3 backend keys are `payflow/dev/terraform.tfstate` for the
+runtime root and `payflow/dev/ecr.tfstate` for the ECR root. These describe the
+Terraform configuration; they do not establish whether any AWS resources or
+state currently exist.
+
+The runtime design is EC2/ALB-based. The ALB currently uses HTTP for this
+learning/demo environment. HTTPS is required before carrying real sensitive
+traffic. EKS/Kubernetes is the planned next infrastructure milestone and is
+not implemented in Terraform yet.
 
 ## Technology stack
 
@@ -140,7 +162,8 @@ npm run dev
 
 Open the Vite URL (normally `http://localhost:5173`). The frontend API
 addresses can be changed with `VITE_AUTH_API_URL` and
-`VITE_TRANSACTION_API_URL` in `frontend/.env`.
+`VITE_TRANSACTION_API_URL` in `frontend/.env`. Run the frontend tests with
+`npm test` and create a production build with `npm run build`.
 
 ## API summary
 
@@ -187,5 +210,8 @@ Run Ruff from the repository root:
 python -m ruff check services database
 ```
 
-Build the frontend with `npm run build` from `frontend/`. Tests do not require
-an AWS account or a real PostgreSQL server.
+Run `npm test` and `npm run build` from `frontend/` for the frontend test suite
+and production build. The regular service tests do not require an AWS account
+or PostgreSQL. The PostgreSQL-backed Transaction integration tests require a
+dedicated PostgreSQL test database configured through
+`PAYFLOW_TEST_DATABASE_URL`.

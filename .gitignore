@@ -25,6 +25,8 @@ build/
 *.tfstate
 *.tfstate.*
 *.tfplan
+*.tfvars
+*.tfvars.json
 terraform.tfvars
 !terraform.tfvars.example
 
