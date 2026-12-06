@@ -201,7 +201,11 @@ jobs:
 
       - name: Check Terraform formatting
         run: |
-          terraform -chdir=infra/terraform fmt -check -recursive
+          if [ -d infra/terraform ]; then
+            terraform -chdir=infra/terraform fmt -check -recursive
+          else
+            echo "Skipping runtime Terraform formatting: directory not present in this ref."
+          fi
 
           if [ -d infra/terraform/ecr ]; then
             terraform -chdir=infra/terraform/ecr fmt -check
@@ -211,8 +215,12 @@ jobs:
 
       - name: Validate runtime Terraform
         run: |
-          terraform -chdir=infra/terraform init -backend=false -input=false
-          terraform -chdir=infra/terraform validate
+          if [ -d infra/terraform ]; then
+            terraform -chdir=infra/terraform init -backend=false -input=false
+            terraform -chdir=infra/terraform validate
+          else
+            echo "Skipping runtime Terraform validation: directory not present in this ref."
+          fi
 
       - name: Validate persistent ECR Terraform
         run: |
