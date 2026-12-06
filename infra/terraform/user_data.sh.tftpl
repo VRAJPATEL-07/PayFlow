@@ -1,0 +1,333 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+exec > >(tee -a /var/log/payflow-bootstrap.log /dev/console) 2>&1
+
+REGION="${aws_region}"
+ENVIRONMENT="${environment}"
+ALB_DNS_NAME="${alb_dns_name}"
+DATABASE_NAME="${database_name}"
+DATABASE_HOST="${database_host}"
+DATABASE_SECRET_ARN="${database_secret}"
+APPLICATION_SECRET_ARN="${application_secret}"
+AUTH_WALLET_IMAGE="${auth_wallet_image}"
+TRANSACTION_IMAGE="${transaction_image}"
+FRAUD_IMAGE="${fraud_image}"
+MIGRATE_IMAGE="${migrate_image}"
+FRONTEND_IMAGE="${frontend_image}"
+
+dnf install -y docker awscli-2 jq curl-minimal python3 amazon-cloudwatch-agent
+systemctl enable --now docker
+mkdir -p /etc/payflow /run/payflow
+chmod 700 /etc/payflow /run/payflow
+
+curl --fail --silent --show-error \
+  https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+  --output /etc/payflow/rds-global-bundle.pem
+chmod 644 /etc/payflow/rds-global-bundle.pem
+
+cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CW_CONFIG'
+{
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/payflow-bootstrap.log",
+            "log_group_name": "/payflow/${environment}/ec2-bootstrap",
+            "log_stream_name": "{instance_id}"
+          }
+        ]
+      }
+    }
+  }
+}
+CW_CONFIG
+amazon-cloudwatch-agent-ctl \
+  -a fetch-config \
+  -m ec2 \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json \
+  -s
+systemctl enable amazon-cloudwatch-agent.service
+
+cat > /usr/local/sbin/payflow-start <<'START_SCRIPT'
+#!/bin/bash
+set -Eeuo pipefail
+
+exec > >(tee -a /var/log/payflow-bootstrap.log /dev/console) 2>&1
+
+REGION="${aws_region}"
+ALB_DNS_NAME="${alb_dns_name}"
+DATABASE_NAME="${database_name}"
+DATABASE_HOST="${database_host}"
+DATABASE_SECRET_ARN="${database_secret}"
+APPLICATION_SECRET_ARN="${application_secret}"
+AUTH_WALLET_IMAGE="${auth_wallet_image}"
+TRANSACTION_IMAGE="${transaction_image}"
+FRAUD_IMAGE="${fraud_image}"
+MIGRATE_IMAGE="${migrate_image}"
+FRONTEND_IMAGE="${frontend_image}"
+
+while ! aws secretsmanager get-secret-value \
+  --region "$REGION" \
+  --secret-id "$APPLICATION_SECRET_ARN" \
+  --query SecretString \
+  --output text > /run/payflow/application-secret.json 2>/dev/null \
+  || ! jq -e '(.JWT_SECRET_KEY | (type == "string" and length >= 32)) and (.DB_PASSWORD | (type == "string" and length >= 32))' \
+    /run/payflow/application-secret.json >/dev/null 2>&1; do
+  echo "Waiting for JWT and application database secrets to be populated in Secrets Manager."
+  sleep 30
+done
+
+while ! aws secretsmanager get-secret-value \
+  --region "$REGION" \
+  --secret-id "$DATABASE_SECRET_ARN" \
+  --query SecretString \
+  --output text > /run/payflow/database-secret.json 2>/dev/null \
+  || ! jq -e '(.username | type == "string" and length > 0) and (.password | type == "string" and length > 0)' \
+    /run/payflow/database-secret.json >/dev/null 2>&1; do
+  echo "Waiting for the RDS-managed database secret."
+  sleep 30
+done
+
+DB_USERNAME="$(jq -er '.username' /run/payflow/database-secret.json)"
+DB_PASSWORD="$(jq -er '.password' /run/payflow/database-secret.json)"
+JWT_SECRET_KEY="$(jq -er '.JWT_SECRET_KEY' /run/payflow/application-secret.json)"
+APP_DB_PASSWORD="$(jq -er '.DB_PASSWORD' /run/payflow/application-secret.json)"
+MASTER_DATABASE_URL="$(
+  DB_USERNAME="$DB_USERNAME" \
+  DB_PASSWORD="$DB_PASSWORD" \
+  DB_HOST="$DATABASE_HOST" \
+  DB_NAME="$DATABASE_NAME" \
+  python3 -c 'import os; from urllib.parse import quote; print("postgresql+psycopg://" + quote(os.environ["DB_USERNAME"], safe="") + ":" + quote(os.environ["DB_PASSWORD"], safe="") + "@" + os.environ["DB_HOST"] + "/" + os.environ["DB_NAME"] + "?sslmode=verify-full&sslrootcert=/etc/payflow/rds-global-bundle.pem")'
+)"
+APP_DATABASE_URL="$(
+  DB_PASSWORD="$APP_DB_PASSWORD" \
+  DB_HOST="$DATABASE_HOST" \
+  DB_NAME="$DATABASE_NAME" \
+  python3 -c 'import os; from urllib.parse import quote; print("postgresql+psycopg://payflow_app:" + quote(os.environ["DB_PASSWORD"], safe="") + "@" + os.environ["DB_HOST"] + "/" + os.environ["DB_NAME"] + "?sslmode=verify-full&sslrootcert=/etc/payflow/rds-global-bundle.pem")'
+)"
+
+umask 077
+printf 'DATABASE_URL=%s\nJWT_SECRET_KEY=%s\nCORS_ORIGINS=http://%s\nAPPLICATION_ENVIRONMENT=production\n' \
+  "$APP_DATABASE_URL" "$JWT_SECRET_KEY" "$ALB_DNS_NAME" > /etc/payflow/auth.env
+cp /etc/payflow/auth.env /etc/payflow/transaction.env
+printf 'FRAUD_SERVICE_URL=http://payflow-fraud:8000\n' >> /etc/payflow/transaction.env
+printf 'APPLICATION_ENVIRONMENT=production\n' > /etc/payflow/fraud.env
+printf 'DATABASE_URL=%s\nAPP_DB_PASSWORD=%s\n' \
+  "$MASTER_DATABASE_URL" "$APP_DB_PASSWORD" > /etc/payflow/migration.env
+chmod 600 /etc/payflow/auth.env /etc/payflow/transaction.env /etc/payflow/fraud.env /etc/payflow/migration.env
+unset DB_USERNAME DB_PASSWORD JWT_SECRET_KEY APP_DB_PASSWORD MASTER_DATABASE_URL APP_DATABASE_URL
+rm -f /run/payflow/database-secret.json /run/payflow/application-secret.json
+
+aws ecr get-login-password --region "$REGION" \
+  | docker login --username AWS --password-stdin "${account_id}.dkr.ecr.$${REGION}.amazonaws.com"
+docker network inspect payflow-app >/dev/null 2>&1 || docker network create payflow-app
+docker pull "$AUTH_WALLET_IMAGE"
+docker pull "$TRANSACTION_IMAGE"
+docker pull "$FRAUD_IMAGE"
+docker pull "$MIGRATE_IMAGE"
+docker pull "$FRONTEND_IMAGE"
+
+PRIVATE_IP="$(curl --fail --silent --show-error \
+  -X PUT http://169.254.169.254/latest/api/token \
+  -H 'X-aws-ec2-metadata-token-ttl-seconds: 21600' \
+  | xargs -I '{}' curl --fail --silent --show-error \
+      -H 'X-aws-ec2-metadata-token: {}' \
+      http://169.254.169.254/latest/meta-data/local-ipv4)"
+LOG_STREAM="$(hostname)"
+RDS_CA_MOUNT="/etc/payflow/rds-global-bundle.pem:/etc/payflow/rds-global-bundle.pem:ro"
+
+docker run --rm -i \
+  --network payflow-app \
+  --env-file /etc/payflow/migration.env \
+  --volume "$RDS_CA_MOUNT" \
+  --entrypoint python \
+  "$MIGRATE_IMAGE" - <<'PYTHON'
+import os
+
+from alembic import command
+from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from psycopg import sql
+import psycopg
+from sqlalchemy import create_engine, text
+
+lock_key = 20261201
+engine = create_engine(
+    os.environ["DATABASE_URL"],
+    connect_args={"connect_timeout": 5},
+    pool_pre_ping=True,
+)
+config = Config("/app/database/alembic.ini")
+config.set_main_option(
+    "script_location",
+    "/app/database/migrations",
+)
+head = ScriptDirectory.from_config(config).get_current_head()
+
+with engine.connect() as lock_connection:
+    lock_connection.execute(
+        text("SELECT pg_advisory_lock(:lock_key)"),
+        {"lock_key": lock_key},
+    )
+    lock_connection.commit()
+    try:
+        current = MigrationContext.configure(lock_connection).get_current_revision()
+        if current != head:
+            command.upgrade(config, "head")
+
+        psycopg_url = os.environ["DATABASE_URL"].replace(
+            "postgresql+psycopg://", "postgresql://", 1
+        )
+        with psycopg.connect(psycopg_url) as admin_connection:
+            app_role = "payflow_app"
+            app_password = os.environ["APP_DB_PASSWORD"]
+            role_exists = admin_connection.execute(
+                "SELECT 1 FROM pg_roles WHERE rolname = %s",
+                (app_role,),
+            ).fetchone()
+            role_action = "ALTER ROLE" if role_exists else "CREATE ROLE"
+            admin_connection.execute(
+                sql.SQL("{} {} WITH LOGIN PASSWORD {}").format(
+                    sql.SQL(role_action),
+                    sql.Identifier(app_role),
+                    sql.Literal(app_password),
+                )
+            )
+            admin_connection.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier("payflow"),
+                    sql.Identifier(app_role),
+                )
+            )
+            for schema in ("auth_wallet", "transactions"):
+                admin_connection.execute(
+                    sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                        sql.Identifier(schema),
+                        sql.Identifier(app_role),
+                    )
+                )
+                admin_connection.execute(
+                    sql.SQL(
+                        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}"
+                    ).format(sql.Identifier(schema), sql.Identifier(app_role))
+                )
+                admin_connection.execute(
+                    sql.SQL(
+                        "GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA {} TO {}"
+                    ).format(sql.Identifier(schema), sql.Identifier(app_role))
+                )
+                admin_connection.execute(
+                    sql.SQL(
+                        "ALTER DEFAULT PRIVILEGES FOR ROLE payflow IN SCHEMA {} "
+                        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {}"
+                    ).format(sql.Identifier(schema), sql.Identifier(app_role))
+                )
+                admin_connection.execute(
+                    sql.SQL(
+                        "ALTER DEFAULT PRIVILEGES FOR ROLE payflow IN SCHEMA {} "
+                        "GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO {}"
+                    ).format(sql.Identifier(schema), sql.Identifier(app_role))
+                )
+    finally:
+        lock_connection.execute(
+            text("SELECT pg_advisory_unlock(:lock_key)"),
+            {"lock_key": lock_key},
+        )
+        lock_connection.commit()
+PYTHON
+
+run_container() {
+  local name="$1"
+  local image="$2"
+  shift 2
+  local log_group="$1"
+  shift
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker run -d \
+    --name "$name" \
+    --restart unless-stopped \
+    --log-driver awslogs \
+    --log-opt "awslogs-region=$REGION" \
+    --log-opt "awslogs-group=$log_group" \
+    --log-opt "awslogs-stream=$LOG_STREAM-$name" \
+    "$@" \
+    "$image"
+}
+
+run_container payflow-auth-wallet "$AUTH_WALLET_IMAGE" \
+  /payflow/${environment}/auth-wallet \
+  --network payflow-app \
+  --publish "$PRIVATE_IP:8000:8000" \
+  --env-file /etc/payflow/auth.env \
+  --volume "$RDS_CA_MOUNT"
+
+run_container payflow-fraud "$FRAUD_IMAGE" \
+  /payflow/${environment}/fraud \
+  --network payflow-app \
+  --network-alias payflow-fraud \
+  --env-file /etc/payflow/fraud.env
+
+run_container payflow-transaction "$TRANSACTION_IMAGE" \
+  /payflow/${environment}/transaction \
+  --network payflow-app \
+  --publish "$PRIVATE_IP:8001:8000" \
+  --env-file /etc/payflow/transaction.env \
+  --volume "$RDS_CA_MOUNT"
+
+run_container payflow-frontend "$FRONTEND_IMAGE" \
+  /payflow/${environment}/frontend \
+  --network payflow-app \
+  --publish "$PRIVATE_IP:80:80"
+
+wait_for_container_health() {
+  local name="$1"
+  local status="unknown"
+  local attempt
+
+  for ((attempt = 1; attempt <= 60; attempt++)); do
+    status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' "$name" 2>/dev/null || true)"
+    if [[ "$status" == "healthy" ]]; then
+      echo "$name container is healthy."
+      return 0
+    fi
+    sleep 10
+  done
+
+  echo "$name container did not become healthy within 600 seconds (status: $status)." >&2
+  return 1
+}
+
+wait_for_container_health payflow-auth-wallet
+wait_for_container_health payflow-fraud
+wait_for_container_health payflow-transaction
+wait_for_container_health payflow-frontend
+
+echo "PayFlow containers started; this host's application ports are private."
+exec sleep infinity
+START_SCRIPT
+chmod 700 /usr/local/sbin/payflow-start
+
+cat > /etc/systemd/system/payflow-bootstrap.service <<'SERVICE'
+[Unit]
+Description=Start PayFlow application containers
+After=network-online.target docker.service amazon-cloudwatch-agent.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/payflow-start
+Restart=on-failure
+RestartSec=60
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+
+systemctl daemon-reload
+systemctl enable payflow-bootstrap.service
+systemctl start --no-block payflow-bootstrap.service
